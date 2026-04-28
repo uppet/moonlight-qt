@@ -136,6 +136,16 @@ private:
     // Data buffers in the queued DU are not valid
     QQueue<DECODE_UNIT> m_FrameInfoQueue;
 
+    // Cached parameter-set bytes from the first IDR of this decoder
+    // session. Used to detect mid-session SPS/VPS changes that indicate
+    // the host swapped its captured display (which keeps stream dimensions
+    // the same but changes VUI fields like color primaries and HDR state).
+    // When a subsequent IDR carries different parameter-set bytes, we ask
+    // the Session to rebuild the decoder so hwaccel surface pools and
+    // color converters get re-created against the new VUI.
+    QByteArray m_CachedSpsBytes;
+    QByteArray m_CachedVpsBytes;
+
     static const uint8_t k_H264TestFrame[];
     static const uint8_t k_HEVCMainTestFrame[];
     static const uint8_t k_HEVCMain10TestFrame[];

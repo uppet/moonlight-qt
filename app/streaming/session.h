@@ -125,6 +125,14 @@ public:
 
     void setShouldExit(bool quitHostApp = false);
 
+    // Notify the session that the video stream's parameters have changed
+    // mid-session in a way that requires the decoder/renderer pipeline
+    // to be rebuilt (e.g. host swapped its captured display, causing the
+    // SPS / VUI to change). This pushes SDL_RENDER_DEVICE_RESET onto the
+    // SDL event queue, reusing the existing recovery path. Safe to call
+    // from any thread.
+    void notifyStreamParametersChanged();
+
 signals:
     void stageStarting(QString stage);
 

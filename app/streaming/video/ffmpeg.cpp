@@ -1996,6 +1996,74 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         return DR_NEED_IDR;
     }
 
+    // Detect host-side stream parameter changes (e.g. captured display
+    // swapped to one with a different colorspace or HDR state). Sunshine
+    // re-emits a fresh SPS - and for HEVC, a fresh VPS - on encoder reinit;
+    // the byte content differs even when stream dimensions don't. Hwaccel
+    // decoders (D3D11VA / DXVA2 / VideoToolbox / VAAPI) are sensitive to
+    // these changes because their surface pool and color-conversion shaders
+    // are configured against the original VUI. If we just keep feeding the
+    // new bitstream, the hardware decoder typically wedges, leaving the
+    // last frame frozen on screen until the user reconnects.
+    //
+    // Detection works by caching the parameter-set NALU bytes from the
+    // first IDR and comparing on every subsequent IDR. A mismatch triggers
+    // SDL_RENDER_DEVICE_RESET via the Session, which destroys the decoder
+    // and renderer on the main thread and recreates them with the new
+    // bitstream parameters - the same path used for window-display change
+    // and GPU device loss. After reset, this FFmpegVideoDecoder is
+    // destroyed and a new one built, so the cache naturally clears.
+    //
+    // Skip for AV1 - its OBU structure differs and Sunshine does no SPS
+    // injection for AV1, so byte comparison is unreliable. AV1 hosts
+    // continue to fall back to the existing FAILED_DECODES_RESET_THRESHOLD
+    // recovery path.
+    if (du->frameType == FRAME_TYPE_IDR
+        && (m_VideoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265))) {
+        bool parametersChanged = false;
+        for (PLENTRY e = entry; e != nullptr; e = e->next) {
+            QByteArray* cache = nullptr;
+            if (e->bufferType == BUFFER_TYPE_SPS) {
+                cache = &m_CachedSpsBytes;
+            }
+            else if (e->bufferType == BUFFER_TYPE_VPS) {
+                cache = &m_CachedVpsBytes;
+            }
+            else {
+                continue;
+            }
+
+            // Compare against cached bytes from the first IDR of this
+            // decoder lifetime. The first IDR primes the cache.
+            if (cache->isEmpty()) {
+                cache->append(e->data, e->length);
+            }
+            else if (cache->size() != e->length
+                     || memcmp(cache->constData(), e->data, e->length) != 0) {
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Parameter set %s changed mid-session "
+                            "(was %d bytes, now %d bytes); host likely swapped "
+                            "captured display.",
+                            e->bufferType == BUFFER_TYPE_SPS ? "SPS" : "VPS",
+                            cache->size(), e->length);
+                // Update the cache to the new value so subsequent IDRs that
+                // arrive before the SDL event loop processes our reset event
+                // don't re-trigger the same notification.
+                cache->clear();
+                cache->append(e->data, e->length);
+                parametersChanged = true;
+                break;
+            }
+        }
+
+        if (parametersChanged) {
+            // Drop this frame; the rebuilt decoder will request a fresh IDR
+            // and re-prime its caches.
+            Session::get()->notifyStreamParametersChanged();
+            return DR_NEED_IDR;
+        }
+    }
+
     if (!m_LastFrameNumber) {
         m_ActiveWndVideoStats.measurementStartUs = LiGetMicroseconds();
         m_LastFrameNumber = du->frameNumber;

@@ -355,6 +355,20 @@ int Session::drSetup(int videoFormat, int width, int height, int frameRate, void
     return 0;
 }
 
+void Session::notifyStreamParametersChanged()
+{
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Stream parameters changed mid-session; triggering decoder rebuild");
+
+    // Push a reset event onto the SDL event queue. The main session loop
+    // already handles this by tearing down and rebuilding the decoder /
+    // renderer pair and requesting a new IDR frame. Same path as device
+    // loss, GPU hot-plug, and window-display change.
+    SDL_Event event;
+    event.type = SDL_RENDER_DEVICE_RESET;
+    SDL_PushEvent(&event);
+}
+
 int Session::drSubmitDecodeUnit(PDECODE_UNIT du)
 {
     // Use a lock since we'll be yanking this decoder out
