@@ -1883,6 +1883,11 @@ void FFmpegVideoDecoder::decoderThreadProc()
                     // to crop it off. If we find our received frame looks close to our requested
                     // size (where "close" is arbitrarily defined as "within 64 pixels") then just
                     // crop the video to our requested size instead.
+                    //
+                    // If the difference is larger than that, the host has swapped its captured
+                    // display to one with a different resolution. In that case, ask the session
+                    // to rebuild the decoder/renderer pair so the rest of the pipeline (frame
+                    // pool, swapchain, scaling) can adapt to the new dimensions.
                     if (frame->width != m_OriginalVideoWidth || frame->height != m_OriginalVideoHeight) {
                         int cropWidth = frame->width - m_OriginalVideoWidth;
                         int cropHeight = frame->height - m_OriginalVideoHeight;
@@ -1902,6 +1907,53 @@ void FFmpegVideoDecoder::decoderThreadProc()
                             frame->crop_right = cropWidth;
                             frame->crop_bottom = cropHeight;
                             av_frame_apply_cropping(frame, 0);
+                        }
+                        else {
+                            // Genuine resolution change. Drop this frame and request a session
+                            // reset; the rebuilt decoder will use the new dimensions and the
+                            // host will respond to LiRequestIdrFrame() with a fresh keyframe.
+                            //
+                            // Strip padding that the encoder may have added on top of the actual
+                            // host resolution (round down to mod-16 for H.264 / mod-64 for HEVC
+                            // is not necessary here -- the next frame's coded size from the host
+                            // will tell us the real number; we just need *some* sane value to
+                            // pass into chooseDecoder()).
+                            int reportedWidth = frame->width;
+                            int reportedHeight = frame->height;
+
+                            // For H.264, encoders pad up to the next mod-16 boundary; for HEVC
+                            // it's mod-64 (CTB) but typically mod-32 in practice. The frame's
+                            // crop_* fields (set by FFmpeg from the bitstream's conformance
+                            // window) give us the visible area.
+                            if (frame->crop_right + frame->crop_left < frame->width
+                                && frame->crop_top + frame->crop_bottom < frame->height) {
+                                reportedWidth = frame->width
+                                                - (int)frame->crop_left - (int)frame->crop_right;
+                                reportedHeight = frame->height
+                                                 - (int)frame->crop_top - (int)frame->crop_bottom;
+                            }
+
+                            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                                        "Stream resolution change detected: decoded frame is "
+                                        "%dx%d (visible %dx%d), expected %dx%d. "
+                                        "Triggering session rebuild.",
+                                        frame->width, frame->height,
+                                        reportedWidth, reportedHeight,
+                                        m_OriginalVideoWidth, m_OriginalVideoHeight);
+
+                            Session::get()->notifyVideoStreamDimensionsChanged(
+                                    reportedWidth, reportedHeight);
+
+                            av_frame_free(&frame);
+                            // Pop the queue entry that was consumed by send_packet for this
+                            // frame so stats stay aligned.
+                            if (!m_FrameInfoQueue.isEmpty()) {
+                                m_FrameInfoQueue.dequeue();
+                            }
+                            // Stop processing further frames; the SDL event loop will tear us
+                            // down and rebuild on the main thread.
+                            SDL_AtomicSet(&m_DecoderThreadShouldQuit, 1);
+                            break;
                         }
                     }
 
