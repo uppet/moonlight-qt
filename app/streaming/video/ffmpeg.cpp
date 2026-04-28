@@ -59,6 +59,55 @@ extern "C" {
 
 #define FAILED_DECODES_RESET_THRESHOLD 20
 
+// Parse a H.264 SPS NALU and return the cropped picture resolution.
+// Returns true on success, false if parsing failed or fields are out of range.
+// `data`/`length` point at an Annex-B SPS NALU including the start code.
+static bool parseH264SpsResolution(const uint8_t* data, int length, int& width, int& height)
+{
+    int nalStart, nalEnd;
+    h264_stream_t* stream = h264_new();
+    if (stream == nullptr) {
+        return false;
+    }
+
+    bool ok = false;
+    find_nal_unit((uint8_t*)data, length, &nalStart, &nalEnd);
+    if (nalStart < length && nalEnd > nalStart) {
+        if (read_nal_unit(stream, (uint8_t*)&data[nalStart], nalEnd - nalStart) > 0
+            && stream->nal->nal_unit_type == 7 /* SPS */) {
+            sps_t* sps = stream->sps;
+
+            // 4:2:0 cropping units (we don't currently support 4:2:2/4:4:4 streams,
+            // and even if we did, our use case is "did the resolution change",
+            // so being slightly off in chroma units does not matter).
+            int subWidthC = 2;
+            int subHeightC = 2;
+
+            int rawWidth = (sps->pic_width_in_mbs_minus1 + 1) * 16;
+            int rawHeight = (2 - sps->frame_mbs_only_flag)
+                            * (sps->pic_height_in_map_units_minus1 + 1) * 16;
+
+            int cropX = 0, cropY = 0;
+            if (sps->frame_cropping_flag) {
+                cropX = subWidthC * (sps->frame_crop_left_offset + sps->frame_crop_right_offset);
+                cropY = subHeightC * (2 - sps->frame_mbs_only_flag)
+                        * (sps->frame_crop_top_offset + sps->frame_crop_bottom_offset);
+            }
+
+            int w = rawWidth - cropX;
+            int h = rawHeight - cropY;
+            if (w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+                width = w;
+                height = h;
+                ok = true;
+            }
+        }
+    }
+
+    h264_free(stream);
+    return ok;
+}
+
 bool FFmpegVideoDecoder::isHardwareAccelerated()
 {
     return m_HwDecodeCfg != nullptr ||
@@ -1996,6 +2045,32 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         return DR_NEED_IDR;
     }
 
+    // Detect mid-session resolution change (e.g. host switched the captured
+    // display) by parsing the SPS that prefixes every IDR. If dimensions
+    // differ from what drSetup() advertised, ask the session to rebuild the
+    // decoder/renderer pair rather than waiting for FAILED_DECODES_RESET_THRESHOLD
+    // avcodec_send_packet() failures (which is unreliable and slow).
+    //
+    // Currently H.264 only; HEVC/AV1 fall back to the post-decode coded_width
+    // check below.
+    if (du->frameType == FRAME_TYPE_IDR
+        && (m_VideoFormat & VIDEO_FORMAT_MASK_H264)
+        && entry != nullptr
+        && entry->bufferType == BUFFER_TYPE_SPS) {
+        int newW = 0, newH = 0;
+        if (parseH264SpsResolution((const uint8_t*)entry->data, entry->length,
+                                   newW, newH)) {
+            Session* sess = Session::get();
+            if (sess != nullptr
+                && (newW != sess->getActiveVideoWidth()
+                 || newH != sess->getActiveVideoHeight())) {
+                sess->notifyVideoStreamDimensionsChanged(newW, newH);
+                // Drop this frame; the rebuilt decoder will request a fresh IDR.
+                return DR_NEED_IDR;
+            }
+        }
+    }
+
     if (!m_LastFrameNumber) {
         m_ActiveWndVideoStats.measurementStartUs = LiGetMicroseconds();
         m_LastFrameNumber = du->frameNumber;
@@ -2099,6 +2174,25 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         }
 
         return DR_NEED_IDR;
+    }
+
+    // Codec-agnostic safety net: after a successful send_packet, FFmpeg has
+    // updated coded_width/coded_height from the bitstream's parameter sets.
+    // If they disagree with what the session thinks, the host swapped its
+    // captured display. This catches HEVC/AV1 streams where we don't have
+    // a SPS parser available, at the cost of one extra frame of latency
+    // versus the H.264 fast path above.
+    if (du->frameType == FRAME_TYPE_IDR
+        && m_VideoDecoderCtx->coded_width > 0
+        && m_VideoDecoderCtx->coded_height > 0) {
+        Session* sess = Session::get();
+        if (sess != nullptr
+            && (m_VideoDecoderCtx->coded_width != sess->getActiveVideoWidth()
+             || m_VideoDecoderCtx->coded_height != sess->getActiveVideoHeight())) {
+            sess->notifyVideoStreamDimensionsChanged(m_VideoDecoderCtx->coded_width,
+                                                     m_VideoDecoderCtx->coded_height);
+            return DR_NEED_IDR;
+        }
     }
 
     m_FrameInfoQueue.enqueue(*du);

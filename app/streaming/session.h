@@ -125,6 +125,14 @@ public:
 
     void setShouldExit(bool quitHostApp = false);
 
+    // Notify the session that the video stream's dimensions have changed
+    // mid-session (e.g. host switched the captured display). This updates
+    // the active stream parameters and triggers a decoder/renderer rebuild.
+    void notifyVideoStreamDimensionsChanged(int width, int height);
+
+    int getActiveVideoWidth() const { return m_ActiveVideoWidth; }
+    int getActiveVideoHeight() const { return m_ActiveVideoHeight; }
+
 signals:
     void stageStarting(QString stage);
 

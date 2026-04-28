@@ -355,6 +355,35 @@ int Session::drSetup(int videoFormat, int width, int height, int frameRate, void
     return 0;
 }
 
+void Session::notifyVideoStreamDimensionsChanged(int width, int height)
+{
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    if (width == m_ActiveVideoWidth && height == m_ActiveVideoHeight) {
+        return;
+    }
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Video stream dimensions changed mid-session: %dx%d -> %dx%d. "
+                "Triggering decoder rebuild.",
+                m_ActiveVideoWidth, m_ActiveVideoHeight, width, height);
+
+    // Update active dimensions so chooseDecoder() picks them up when
+    // the SDL_RENDER_DEVICE_RESET branch in the SDL event loop runs.
+    m_ActiveVideoWidth = width;
+    m_ActiveVideoHeight = height;
+
+    // Push a reset event onto the SDL event queue. The main session
+    // loop already handles this by tearing down and rebuilding the
+    // decoder/renderer pair and requesting a new IDR frame. This is
+    // the same path used for hot-plug GPU loss / window-display change.
+    SDL_Event event;
+    event.type = SDL_RENDER_DEVICE_RESET;
+    SDL_PushEvent(&event);
+}
+
 int Session::drSubmitDecodeUnit(PDECODE_UNIT du)
 {
     // Use a lock since we'll be yanking this decoder out
